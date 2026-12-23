@@ -18,3 +18,7 @@ zstandard>=0.22.0
 
 # tiktoken_to_hf.py, convert_parquet_tree.py
 rich>=13.0.0
+
+# ngrams.py (verify also needs torch and a transformers release with Qwen4 MoE)
+numpy>=1.24
+safetensors>=0.4

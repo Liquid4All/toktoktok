@@ -1,0 +1,24 @@
+# BPE training followed by an n-gram embedding table for a Qwen4 / Qwen-Flash-Next
+# style model. Run from the repo root:
+#   cargo run --release -- -c examples/ngrams.yaml
+#   python scripts/ngrams.py verify ngrams.safetensors
+output: ./tokenizer.tiktoken
+working_set_mb: 256
+threads: -1
+special_tokens: ["<|endoftext|>"]   # also the EOS that separates documents
+phases:
+  - name: Sample corpus
+    merges: 2000
+    sources:
+      - path: ./test_data
+
+ngrams:
+  output: ./ngrams.safetensors     # plus ngrams.json with the model config
+  size: 1048576                    # embedding rows of one n-gram layer
+  layers: 2                        # PLE layers; each hashes differently
+  ngram_size: 3                    # bigrams and trigrams
+  heads_per_ngram: 8
+  # vocab_size: 8192               # the model's vocab_size, if padded
+  # By default the pass counts the sources of all phases. To use another corpus:
+  # sources:
+  #   - file: ./examples/fineweb_data.parquet
