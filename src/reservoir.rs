@@ -1,558 +1,274 @@
+//! Uniform, memory-bounded sample of the training corpus.
+//!
+//! Documents are grouped into chunks of about [`CHUNK_BYTES`] of raw text. Chunks are
+//! sampled with Algorithm R, so every chunk of the corpus has the same chance to be kept
+//! no matter how large the corpus is. The sample is kept as raw text, the most compact
+//! form, and only kept chunks are ever pre-tokenized: the sampling decision is made
+//! before any tokenization work. The kept text is then reduced to distinct pre-tokens
+//! with counts ("words"), on which BPE training runs.
 use ahash::AHashMap;
-use crossbeam::channel::{bounded, Sender};
 use indicatif::{ProgressBar, ProgressStyle};
-use parquet::file::reader::{FileReader, SerializedFileReader};
-use parquet::record::RowAccessor;
 use rand::prelude::*;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use rayon::prelude::*;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use walkdir::WalkDir;
+use std::error::Error;
 
+use crate::bpe::Encoder;
 use crate::config::Source;
-use crate::hardcoded::apply_hardcoded_merges;
-use crate::tokenizer::{pre_tokenize_with_special_tokens, PreToken};
+use crate::tokenizer::{for_each_piece, Segment, SpecialSplitter};
 
-// Sentinel token to mark boundaries between documents
-// Using a value that won't conflict with real tokens
-const SENTINEL: u32 = u32::MAX;
+/// Raw text per sampled chunk. Small enough for a fine-grained sample, large enough to
+/// keep per-chunk overhead negligible.
+const CHUNK_BYTES: usize = 64 * 1024;
 
-// Minimum tokens per chunk to reduce overhead
-// With 10K tokens/chunk: overhead is 72 bytes / (10K * 12) = 0.06%
-const MIN_CHUNK_SIZE: usize = 10_000;
-
-/// A chunk of tokenized data
-/// Stores token IDs in a linked-list structure for efficient merging
-#[derive(Debug)]
-pub struct TokenChunk {
-    /// Token IDs (dense storage) - contains SENTINEL markers between documents
-    pub tokens: Vec<u32>,
-    /// Next pointers (index-based linked list, -1 = end of segment)
-    pub next: Vec<i32>,
-    /// Previous pointers (index-based linked list, -1 = start of segment)
-    pub prev: Vec<i32>,
-    /// Number of active tokens (excludes sentinels and deleted tokens)
-    pub active_count: usize,
-    /// Starting indices of each chain segment (multiple heads due to sentinels)
-    pub segment_heads: Vec<i32>,
+/// A run of whole documents.
+struct Chunk {
+    text: String,
+    /// End offset of each document in `text`.
+    ends: Vec<u32>,
 }
 
-impl TokenChunk {
-    /// Create a new chunk from tokens with sentinel markers
-    /// Sentinels are excluded from the linked list to prevent merging across boundaries
-    pub fn new(tokens: Vec<u32>) -> Self {
-        let len = tokens.len();
-        if len == 0 {
-            return Self {
-                tokens: Vec::new(),
-                next: Vec::new(),
-                prev: Vec::new(),
-                active_count: 0,
-                segment_heads: Vec::new(),
-            };
-        }
-
-        let mut next = vec![-1i32; len];
-        let mut prev = vec![-1i32; len];
-        let mut segment_heads = Vec::new();
-        let mut active_count = 0;
-        let mut last_non_sentinel: i32 = -1;
-        let mut segment_started = false;
-
-        for i in 0..len {
-            if tokens[i] == SENTINEL {
-                // Sentinel: break the chain, next segment will start fresh
-                last_non_sentinel = -1;
-                segment_started = false;
-            } else {
-                active_count += 1;
-                if !segment_started {
-                    // Start of a new segment
-                    segment_heads.push(i as i32);
-                    segment_started = true;
-                }
-                if last_non_sentinel >= 0 {
-                    next[last_non_sentinel as usize] = i as i32;
-                    prev[i] = last_non_sentinel;
-                }
-                last_non_sentinel = i as i32;
-            }
-        }
-
+impl Chunk {
+    fn new() -> Self {
         Self {
-            tokens,
-            next,
-            prev,
-            active_count,
-            segment_heads,
+            text: String::with_capacity(CHUNK_BYTES + 4096),
+            ends: Vec::new(),
         }
     }
 
-    /// Estimate memory usage in bytes
-    pub fn memory_size(&self) -> usize {
-        // tokens: 4 bytes per u32
-        // next: 4 bytes per i32
-        // prev: 4 bytes per i32
-        // Total: 12 bytes per token position
-        // Plus Vec overhead and struct size
-        self.tokens.len() * 12 +
-        self.segment_heads.len() * 4 +
-        96 + std::mem::size_of::<Self>()
+    fn size(&self) -> usize {
+        self.text.capacity() + self.ends.capacity() * 4 + std::mem::size_of::<Self>()
     }
 
-    /// Iterate over adjacent pairs across all segments
-    pub fn iter_pairs(&self) -> PairIterator<'_> {
-        PairIterator {
-            chunk: self,
-            segment_idx: 0,
-            current: self.segment_heads.first().copied().unwrap_or(-1),
-        }
+    fn docs(&self) -> impl Iterator<Item = &str> {
+        let mut start = 0;
+        self.ends.iter().map(move |&end| {
+            let doc = &self.text[start..end as usize];
+            start = end as usize;
+            doc
+        })
     }
 }
 
-pub struct PairIterator<'a> {
-    chunk: &'a TokenChunk,
-    segment_idx: usize,
-    current: i32,
-}
-
-impl<'a> Iterator for PairIterator<'a> {
-    type Item = (u32, u32, i32); // (left_token, right_token, left_index)
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if self.current < 0 {
-                // Try next segment
-                self.segment_idx += 1;
-                if self.segment_idx >= self.chunk.segment_heads.len() {
-                    return None;
-                }
-                self.current = self.chunk.segment_heads[self.segment_idx];
-                continue;
-            }
-
-            let current_idx = self.current as usize;
-            let next_idx = self.chunk.next[current_idx];
-
-            if next_idx < 0 {
-                // End of this segment, try next
-                self.segment_idx += 1;
-                if self.segment_idx >= self.chunk.segment_heads.len() {
-                    return None;
-                }
-                self.current = self.chunk.segment_heads[self.segment_idx];
-                continue;
-            }
-
-            let left = self.chunk.tokens[current_idx];
-            let right = self.chunk.tokens[next_idx as usize];
-            let result = (left, right, self.current);
-
-            self.current = next_idx;
-            return Some(result);
-        }
-    }
-}
-
-/// Reservoir of training data with bounded memory usage
 pub struct Reservoir {
-    /// Chunks of tokenized data
-    pub chunks: Vec<TokenChunk>,
-    /// Maximum memory in bytes
+    chunks: Vec<Chunk>,
+    bytes: usize,
     max_bytes: usize,
-    /// Current estimated memory usage
-    current_bytes: usize,
-    /// Total items seen (for reservoir sampling)
-    total_seen: u64,
-    /// Random number generator
+    seen: u64,
+    full: bool,
     rng: Xoshiro256PlusPlus,
+    docs: u64,
+    text_bytes: u64,
+}
+
+/// A distinct pre-token, encoded with the current ranks, and its frequency in the sample.
+pub struct Word {
+    pub ids: Vec<u32>,
+    pub count: u64,
 }
 
 impl Reservoir {
-    pub fn new(max_bytes: usize) -> Self {
+    fn new(max_bytes: usize) -> Self {
         Self {
             chunks: Vec::new(),
+            bytes: 0,
             max_bytes,
-            current_bytes: 0,
-            total_seen: 0,
+            seen: 0,
+            full: false,
             rng: Xoshiro256PlusPlus::seed_from_u64(42),
+            docs: 0,
+            text_bytes: 0,
         }
     }
 
-    /// Add a large consolidated chunk to the reservoir
-    pub fn add(&mut self, tokens: Vec<u32>) -> bool {
-        if tokens.is_empty() {
-            return false;
-        }
-
-        let chunk = TokenChunk::new(tokens);
-        let chunk_size = chunk.memory_size();
-
-        self.total_seen += 1;
-
-        if self.current_bytes + chunk_size <= self.max_bytes {
-            self.current_bytes += chunk_size;
-            self.chunks.push(chunk);
-            true
-        } else {
-            // Reservoir sampling
-            let reservoir_size = self.chunks.len() as f64;
-            let prob = reservoir_size / (self.total_seen as f64);
-
-            if self.rng.gen::<f64>() < prob {
-                let idx = self.rng.gen_range(0..self.chunks.len());
-                let old_size = self.chunks[idx].memory_size();
-                self.current_bytes = self.current_bytes - old_size + chunk_size;
-                self.chunks[idx] = chunk;
-                true
-            } else {
-                false
+    fn offer(&mut self, mut chunk: Chunk) {
+        self.seen += 1;
+        chunk.text.shrink_to_fit();
+        chunk.ends.shrink_to_fit();
+        let size = chunk.size();
+        if !self.full {
+            if self.bytes + size <= self.max_bytes || self.chunks.is_empty() {
+                self.bytes += size;
+                self.chunks.push(chunk);
+                return;
             }
+            self.full = true;
+        }
+        let j = self.rng.gen_range(0..self.seen) as usize;
+        if j < self.chunks.len() {
+            self.bytes = self.bytes - self.chunks[j].size() + size;
+            self.chunks[j] = chunk;
         }
     }
 
-    /// Total number of active tokens across all chunks
-    pub fn total_tokens(&self) -> usize {
-        self.chunks.iter().map(|c| c.active_count).sum()
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
     }
 
-    /// Memory usage
-    pub fn memory_usage(&self) -> usize {
-        self.current_bytes
-    }
-
-    pub fn sampling_rate(&self) -> f64 {
-        if self.total_seen == 0 {
-            1.0
-        } else {
-            (self.chunks.len() as f64) / (self.total_seen as f64)
-        }
-    }
-}
-
-/// Collect all source files from the given sources
-pub fn collect_files(sources: &[Source]) -> Vec<std::path::PathBuf> {
-    let mut files = Vec::new();
-
-    for source in sources {
-        if let Some(path) = &source.path {
-            for entry in WalkDir::new(path).follow_links(true).into_iter().filter_map(|e| e.ok()) {
-                let path = entry.path();
-                if path.is_file() {
-                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                    if ext == "txt" || ext == "parquet" {
-                        files.push(path.to_path_buf());
+    /// Reduce the sample to distinct pre-tokens with counts and encode each once.
+    /// Pre-tokens that encode to a single token can never take part in a merge and are
+    /// dropped. Special tokens split documents and are not counted.
+    pub fn into_words(self, encoder: &Encoder, special_tokens: &[String]) -> (Vec<Word>, u64) {
+        let splitter = SpecialSplitter::new(special_tokens);
+        // Count in groups of chunks so per-chunk maps stay small next to the total, and
+        // merge them into hash-partitioned shards in parallel.
+        let threads = rayon::current_num_threads();
+        let shard_hasher = ahash::RandomState::with_seeds(1, 2, 3, 4);
+        let shard_of = |piece: &str| (shard_hasher.hash_one(piece) % threads as u64) as usize;
+        let mut shards: Vec<AHashMap<&str, u64>> = (0..threads).map(|_| AHashMap::new()).collect();
+        for chunks in self.chunks.chunks(threads * 8) {
+            let locals: Vec<Vec<AHashMap<&str, u64>>> = chunks
+                .par_iter()
+                .map(|chunk| {
+                    let mut counts: Vec<AHashMap<&str, u64>> =
+                        (0..threads).map(|_| AHashMap::new()).collect();
+                    for doc in chunk.docs() {
+                        splitter.split(doc, |_| 0, |segment| {
+                            if let Segment::Text(text) = segment {
+                                for_each_piece(text, |p| {
+                                    *counts[shard_of(p)].entry(p).or_default() += 1
+                                });
+                            }
+                        });
                     }
-                }
-            }
-        }
-
-        if let Some(file) = &source.file {
-            if file.exists() {
-                files.push(file.clone());
-            }
-        }
-    }
-
-    files
-}
-
-/// Batch accumulator for consolidating small token sequences
-struct TokenBatcher {
-    buffer: Vec<u32>,
-    sender: Sender<Vec<u32>>,
-}
-
-impl TokenBatcher {
-    fn new(sender: Sender<Vec<u32>>) -> Self {
-        Self {
-            buffer: Vec::with_capacity(MIN_CHUNK_SIZE * 2),
-            sender,
-        }
-    }
-
-    fn add(&mut self, tokens: Vec<u32>) {
-        if tokens.is_empty() {
-            return;
-        }
-
-        // Add sentinel if buffer not empty (to separate documents)
-        if !self.buffer.is_empty() {
-            self.buffer.push(SENTINEL);
-        }
-        self.buffer.extend(tokens);
-
-        // Flush if we have enough
-        if self.buffer.len() >= MIN_CHUNK_SIZE {
-            self.flush();
-        }
-    }
-
-    fn flush(&mut self) {
-        if !self.buffer.is_empty() {
-            let batch = std::mem::replace(&mut self.buffer, Vec::with_capacity(MIN_CHUNK_SIZE * 2));
-            let _ = self.sender.send(batch);
-        }
-    }
-}
-
-impl Drop for TokenBatcher {
-    fn drop(&mut self) {
-        self.flush();
-    }
-}
-
-/// Process a batch of lines in parallel, return consolidated tokens
-fn process_batch_to_tokens(
-    lines: &[String],
-    pair_to_id: &AHashMap<(u32, u32), u32>,
-    byte_to_token: &[u32; 256],
-    special_tokens: &[String],
-) -> Vec<u32> {
-    // Tokenize in parallel
-    let token_seqs: Vec<Vec<u32>> = lines
-        .par_iter()
-        .flat_map(|line| {
-            let pre_tokens = pre_tokenize_with_special_tokens(line, special_tokens);
-            pre_tokens
-                .into_iter()
-                .filter_map(|pt| match pt {
-                    PreToken::Regular(bytes) => {
-                        let tokens = apply_hardcoded_merges(&bytes, pair_to_id, byte_to_token);
-                        if tokens.is_empty() { None } else { Some(tokens) }
-                    }
-                    PreToken::Special(()) => None,
+                    counts
                 })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-
-    // Consolidate with sentinels
-    let total_len: usize = token_seqs.iter().map(|s| s.len()).sum::<usize>() + token_seqs.len();
-    let mut result = Vec::with_capacity(total_len);
-
-    for (i, seq) in token_seqs.into_iter().enumerate() {
-        if i > 0 {
-            result.push(SENTINEL);
-        }
-        result.extend(seq);
-    }
-
-    result
-}
-
-/// Process a text file, batching tokens
-fn process_txt_file_batched(
-    path: &Path,
-    batcher: &mut TokenBatcher,
-    pair_to_id: &AHashMap<(u32, u32), u32>,
-    byte_to_token: &[u32; 256],
-    special_tokens: &[String],
-    lines_counter: &AtomicU64,
-    verbose: bool,
-) -> std::io::Result<()> {
-    let file = File::open(path)?;
-    let reader = BufReader::with_capacity(256 * 1024, file);
-
-    const BATCH_SIZE: usize = 1000;
-    let mut batch = Vec::with_capacity(BATCH_SIZE);
-    let mut first_line_logged = false;
-
-    for line in reader.lines() {
-        if let Ok(line) = line {
-            // Log first line of file for debugging
-            if verbose && !first_line_logged && !line.is_empty() {
-                let preview: String = line.chars().take(100).collect();
-                eprintln!("        [DEBUG] First line of {:?}: {:?}", path.file_name().unwrap_or_default(), preview);
-                first_line_logged = true;
-            }
-
-            batch.push(line);
-            if batch.len() >= BATCH_SIZE {
-                let tokens = process_batch_to_tokens(&batch, pair_to_id, byte_to_token, special_tokens);
-                lines_counter.fetch_add(batch.len() as u64, Ordering::Relaxed);
-                batcher.add(tokens);
-                batch.clear();
-            }
-        }
-    }
-
-    if !batch.is_empty() {
-        let tokens = process_batch_to_tokens(&batch, pair_to_id, byte_to_token, special_tokens);
-        lines_counter.fetch_add(batch.len() as u64, Ordering::Relaxed);
-        batcher.add(tokens);
-    }
-
-    Ok(())
-}
-
-/// Process a parquet file, batching tokens
-fn process_parquet_file_batched(
-    path: &Path,
-    batcher: &mut TokenBatcher,
-    pair_to_id: &AHashMap<(u32, u32), u32>,
-    byte_to_token: &[u32; 256],
-    special_tokens: &[String],
-    lines_counter: &AtomicU64,
-    verbose: bool,
-) -> std::io::Result<()> {
-    let file = File::open(path)?;
-    let reader = SerializedFileReader::new(file)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-
-    let metadata = reader.metadata();
-    let schema = metadata.file_metadata().schema_descr();
-    let mut text_col_idx = None;
-
-    for (idx, col) in schema.columns().iter().enumerate() {
-        if col.name() == "text" {
-            text_col_idx = Some(idx);
-            break;
-        }
-    }
-
-    let text_col_idx = match text_col_idx {
-        Some(idx) => idx,
-        None => return Ok(()),
-    };
-
-    let mut row_iter = reader.get_row_iter(None)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-
-    const BATCH_SIZE: usize = 1000;
-    let mut batch = Vec::with_capacity(BATCH_SIZE);
-    let mut first_row_logged = false;
-
-    while let Some(row_result) = row_iter.next() {
-        if let Ok(row) = row_result {
-            if let Ok(text) = row.get_string(text_col_idx) {
-                // Log first row of file for debugging
-                if verbose && !first_row_logged && !text.is_empty() {
-                    let preview: String = text.chars().take(100).collect();
-                    eprintln!("        [DEBUG] First row of {:?}: {:?}", path.file_name().unwrap_or_default(), preview);
-                    first_row_logged = true;
+                .collect();
+            shards.par_iter_mut().enumerate().for_each(|(i, shard)| {
+                for local in &locals {
+                    for (&piece, &count) in &local[i] {
+                        *shard.entry(piece).or_default() += count;
+                    }
                 }
-
-                batch.push(text.to_string());
-                if batch.len() >= BATCH_SIZE {
-                    let tokens = process_batch_to_tokens(&batch, pair_to_id, byte_to_token, special_tokens);
-                    lines_counter.fetch_add(batch.len() as u64, Ordering::Relaxed);
-                    batcher.add(tokens);
-                    batch.clear();
-                }
-            }
+            });
         }
+        let pieces: Vec<(&str, u64)> = shards.into_iter().flatten().collect();
+        let encoded: Vec<(Word, u64)> = pieces
+            .par_iter()
+            .map(|&(piece, count)| {
+                let mut ids = Vec::with_capacity(piece.len());
+                encoder.encode_piece(piece.as_bytes(), &mut ids);
+                let tokens = ids.len() as u64 * count;
+                ids.shrink_to_fit();
+                (Word { ids, count }, tokens)
+            })
+            .collect();
+        let tokens = encoded.iter().map(|(_, t)| t).sum();
+        let words = encoded
+            .into_iter()
+            .filter_map(|(w, _)| (w.ids.len() > 1).then_some(w))
+            .collect();
+        (words, tokens)
     }
-
-    if !batch.is_empty() {
-        let tokens = process_batch_to_tokens(&batch, pair_to_id, byte_to_token, special_tokens);
-        lines_counter.fetch_add(batch.len() as u64, Ordering::Relaxed);
-        batcher.add(tokens);
-    }
-
-    Ok(())
 }
 
-/// Fill reservoir from sources - memory efficient with batched chunks
+/// Stream all sources and keep a uniform sample of at most `max_bytes` of raw text.
 pub fn fill_reservoir(
     sources: &[Source],
     max_bytes: usize,
-    pair_to_id: &AHashMap<(u32, u32), u32>,
-    byte_to_token: &[u32; 256],
-    special_tokens: &[String],
     verbose: bool,
-) -> Reservoir {
-    let files = collect_files(sources);
-    let num_files = files.len();
+) -> Result<Reservoir, Box<dyn Error>> {
+    let files = crate::corpus::files(sources).collect::<Result<Vec<_>, _>>()?;
+    println!("      Found {} files to process", files.len());
+    println!(
+        "      Text sample budget: {:.2} GB in chunks of {} KB",
+        max_bytes as f64 / (1u64 << 30) as f64,
+        CHUNK_BYTES / 1024
+    );
 
-    println!("      Found {} files to process", num_files);
-    println!("      Memory budget: {:.2} GB", max_bytes as f64 / 1024.0 / 1024.0 / 1024.0);
-    println!("      Chunk size: {} tokens (reduces overhead)", MIN_CHUNK_SIZE);
-
-    let pb = ProgressBar::new(num_files as u64);
+    let pb = ProgressBar::new(files.len() as u64);
     pb.set_style(
         ProgressStyle::default_bar()
-            .template("      [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} files ({eta})")
+            .template("      [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} files {msg}")
             .unwrap()
             .progress_chars("█▓░"),
     );
 
-    // Bounded channel - each message is now a large batch (~10K tokens)
-    let (sender, receiver) = bounded::<Vec<u32>>(1000);
-
-    let lines_counter = AtomicU64::new(0);
-
-    let pair_to_id = pair_to_id.clone();
-    let byte_to_token = *byte_to_token; // Copy the array
-    let special_tokens = special_tokens.to_vec();
-    let pb_clone = pb.clone();
-
-    // Producer: process files sequentially but tokenize in parallel
-    // Sequential file processing to control memory, parallel tokenization for speed
-    let producer = thread::spawn(move || {
-        let mut batcher = TokenBatcher::new(sender);
-
-        for file_path in &files {
-            let ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("");
-
-            match ext {
-                "txt" => {
-                    let _ = process_txt_file_batched(
-                        file_path, &mut batcher, &pair_to_id, &byte_to_token, &special_tokens, &lines_counter, verbose
-                    );
-                }
-                "parquet" => {
-                    let _ = process_parquet_file_batched(
-                        file_path, &mut batcher, &pair_to_id, &byte_to_token, &special_tokens, &lines_counter, verbose
-                    );
-                }
-                _ => {}
-            }
-
-            pb_clone.inc(1);
-        }
-
-        // Batcher drops here, flushing remaining tokens
-        drop(batcher);
-        lines_counter.load(Ordering::Relaxed)
-    });
-
-    // Consumer: add batched chunks to reservoir
     let mut reservoir = Reservoir::new(max_bytes);
-
-    for tokens in receiver {
-        reservoir.add(tokens);
+    let mut chunk = Chunk::new();
+    for path in &files {
+        let mut logged = false;
+        crate::corpus::batches(path, 1024, |batch| {
+            for doc in batch.iter().filter(|d| !d.is_empty()) {
+                if verbose && !logged {
+                    let preview: String = doc.chars().take(100).collect();
+                    pb.println(format!("        [DEBUG] First record of {path:?}: {preview:?}"));
+                    logged = true;
+                }
+                reservoir.docs += 1;
+                reservoir.text_bytes += doc.len() as u64;
+                chunk.text.push_str(doc);
+                chunk.ends.push(chunk.text.len() as u32);
+                if chunk.text.len() >= CHUNK_BYTES {
+                    reservoir.offer(std::mem::replace(&mut chunk, Chunk::new()));
+                }
+            }
+            pb.set_message(format!(
+                "({} docs, {:.2} GB)",
+                reservoir.docs,
+                reservoir.text_bytes as f64 / (1u64 << 30) as f64
+            ));
+            Ok(true)
+        })
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+        pb.inc(1);
     }
-
-    let total_lines = producer.join().unwrap_or(0);
-
-    pb.finish_with_message("done");
+    if !chunk.text.is_empty() {
+        reservoir.offer(chunk);
+    }
+    pb.finish();
 
     println!(
-        "      Processed {} lines/rows from {} files",
-        total_lines,
-        num_files
+        "      Read {} documents ({:.2} GB of text) from {} files",
+        reservoir.docs,
+        reservoir.text_bytes as f64 / (1u64 << 30) as f64,
+        files.len()
     );
     println!(
-        "      Reservoir: {} chunks, {} tokens, {:.2} GB ({:.2}% of budget)",
+        "      Sample: {} of {} chunks ({:.2}%), {:.2} GB",
         reservoir.chunks.len(),
-        reservoir.total_tokens(),
-        reservoir.memory_usage() as f64 / 1024.0 / 1024.0 / 1024.0,
-        (reservoir.memory_usage() as f64 / max_bytes as f64) * 100.0
+        reservoir.seen,
+        100.0 * reservoir.chunks.len() as f64 / reservoir.seen.max(1) as f64,
+        reservoir.bytes as f64 / (1u64 << 30) as f64
     );
+    Ok(reservoir)
+}
 
-    if reservoir.total_seen > reservoir.chunks.len() as u64 {
-        println!(
-            "      Sampling rate: {:.4}% ({} seen, {} kept)",
-            reservoir.sampling_rate() * 100.0,
-            reservoir.total_seen,
-            reservoir.chunks.len()
-        );
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunk(i: usize) -> Chunk {
+        let mut c = Chunk::new();
+        c.text.push_str(&format!("{i:04}"));
+        c.ends.push(4);
+        c
     }
 
-    reservoir
+    #[test]
+    fn sample_is_bounded_and_uniform() {
+        // 1000 equal chunks with room for 100: each should be kept 10% of the time.
+        let mut kept = vec![0u32; 1000];
+        let size = {
+            let mut c = chunk(0);
+            c.text.shrink_to_fit();
+            c.ends.shrink_to_fit();
+            c.size()
+        };
+        for seed in 0..200 {
+            let mut r = Reservoir::new(size * 100);
+            r.rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+            for i in 0..1000 {
+                r.offer(chunk(i));
+            }
+            assert_eq!(r.chunks.len(), 100);
+            assert!(r.bytes <= size * 100);
+            for c in &r.chunks {
+                kept[c.text.parse::<usize>().unwrap()] += 1;
+            }
+        }
+        let early: u32 = kept[..500].iter().sum();
+        let late: u32 = kept[500..].iter().sum();
+        assert!((early as f64 / late as f64 - 1.0).abs() < 0.1, "{early} vs {late}");
+    }
 }
