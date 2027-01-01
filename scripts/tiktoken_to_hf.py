@@ -347,6 +347,37 @@ def print_stats(
     console.print(comp_table)
 
 
+def bundle_ngrams(table_path, encoding, hf_tokenizer, output_dir, console):
+    """Copy an n-gram table and its summary next to the tokenizer if their IDs agree."""
+    import json
+    import shutil
+
+    summary_path = os.path.splitext(table_path)[0] + ".json"
+    with open(summary_path, encoding="utf-8") as f:
+        summary = json.load(f)
+    tok = summary["tokenizer"]
+    problems = []
+    if tok["mergeable_ranks"] != len(encoding._mergeable_ranks):
+        problems.append(f"table has {tok['mergeable_ranks']} ranks, tokenizer {len(encoding._mergeable_ranks)}")
+    for i, name in enumerate(tok["special_tokens"]):
+        expected = tok["mergeable_ranks"] + i
+        if hf_tokenizer.convert_tokens_to_ids(name) != expected:
+            problems.append(f"special token {name!r} is not ID {expected} in the HF tokenizer")
+    if len(hf_tokenizer) > summary["qwen4_config"]["vocab_size"]:
+        problems.append(
+            f"the HF tokenizer has {len(hf_tokenizer)} tokens but the table was hashed for vocab_size "
+            f"{summary['qwen4_config']['vocab_size']}; rerun with ngrams.vocab_size set to the model's vocab_size"
+        )
+    if problems:
+        console.print("[bold red]Error:[/] n-gram table does not match this tokenizer: " + "; ".join(problems))
+        sys.exit(1)
+    shutil.copy(table_path, os.path.join(output_dir, "ngrams.safetensors"))
+    shutil.copy(summary_path, os.path.join(output_dir, "ngrams.json"))
+    q = summary["qwen4_config"]
+    console.print(f"  Copied n-gram table to [cyan]{output_dir}[/] (ngrams.safetensors, ngrams.json)")
+    console.print(f"  Qwen4 config: {json.dumps(q)}")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Convert tiktoken BPE tokenizer to HuggingFace format and verify equivalence"
@@ -366,6 +397,11 @@ def main():
         "--output-dir",
         default="hf_tokenizer",
         help="Output directory for HuggingFace tokenizer (default: hf_tokenizer)",
+    )
+    parser.add_argument(
+        "--ngrams",
+        help="N-gram table (.safetensors from the trainer) to copy into the output directory "
+        "after checking that its token IDs match this tokenizer",
     )
     parser.add_argument(
         "--skip-convert",
@@ -427,6 +463,8 @@ def main():
 
     hf_tokenizer = PreTrainedTokenizerFast.from_pretrained(output_dir)
     console.print(f"  Loaded HuggingFace tokenizer with [cyan]{len(hf_tokenizer):,}[/] tokens")
+    if args.ngrams:
+        bundle_ngrams(args.ngrams, tiktoken_enc, hf_tokenizer, output_dir, console)
 
     # Step 4: Print stats
     console.print()

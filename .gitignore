@@ -4,6 +4,9 @@
 
 # Trained vocabularies and converted tokenizers
 *.tiktoken
+/ngrams.safetensors
+/ngrams.json
+/ngrams.tsv
 /hf_tokenizer/
 
 # Python
